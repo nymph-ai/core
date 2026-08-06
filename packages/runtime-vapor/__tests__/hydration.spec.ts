@@ -172,7 +172,7 @@ async function testHydration(
   }
 
   app.mount(container)
-  return { data, container, html }
+  return { data, container, html, app }
 }
 
 const triggerEvent = (type: string, el: Element) => {
@@ -4455,6 +4455,345 @@ describe('Vapor Mode hydration', () => {
       data.key++
       await nextTick()
       expect(container.textContent).toBe('content')
+    })
+
+    test.each([
+      {
+        initial: { showA: true, showB: false },
+        initialText: 'A',
+      },
+      {
+        initial: { showA: false, showB: false },
+        initialText: 'fallback',
+      },
+      {
+        initial: { showA: false, showB: true },
+        initialText: 'B',
+      },
+    ])(
+      'multiple forwarded roots resolve receiver fallback once from $initialText',
+      async ({ initial, initialText }) => {
+        const data = reactive({ ...initial })
+        const { container } = await testHydration(
+          `<script setup>
+        const components = _components
+        const data = _data
+      </script>
+      <template>
+        <components.Carrier>
+          <template #a><span v-if="data.showA">A</span></template>
+          <template #b><span v-if="data.showB">B</span></template>
+        </components.Carrier>
+      </template>`,
+          {
+            Receiver: `<template><slot><span>fallback</span></slot></template>`,
+            Carrier: `<script setup>const components = _components</script>
+          <template>
+            <components.Receiver>
+              <slot name="a" />
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+          },
+          data,
+        )
+        expect(container.textContent).toBe(initialText)
+        expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+
+        if (initialText === 'A') {
+          data.showB = true
+        } else if (initialText === 'B') {
+          data.showA = true
+        }
+        if (initialText !== 'fallback') {
+          await nextTick()
+          expect(container.textContent).toBe('AB')
+        }
+
+        data.showA = false
+        data.showB = false
+        await nextTick()
+        expect(container.textContent).toBe('fallback')
+
+        data.showB = true
+        await nextTick()
+        expect(container.textContent).toBe('B')
+
+        data.showA = true
+        await nextTick()
+        expect(container.textContent).toBe('AB')
+
+        data.showA = false
+        data.showB = false
+        await nextTick()
+        expect(container.textContent).toBe('fallback')
+      },
+    )
+
+    test('multiple invalid forwarded roots hydrate fragment fallback without child anchors', async () => {
+      const data = reactive({ showA: false, showB: false, fallback: true })
+      const { container } = await testHydration(
+        `<script setup>
+        const components = _components
+        const data = _data
+      </script>
+      <template>
+        <components.Carrier>
+          <template #a><span v-if="data.showA">A</span></template>
+          <template #b><span v-if="data.showB">B</span></template>
+        </components.Carrier>
+      </template>`,
+        {
+          Receiver: `<script setup>const data = _data</script>
+          <template>
+            <slot>
+              <template v-if="data.fallback">
+                <span>fallback 1</span><span>fallback 2</span>
+              </template>
+            </slot>
+          </template>`,
+          Carrier: `<script setup>const components = _components</script>
+          <template>
+            <components.Receiver>
+              <slot name="a" />
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('fallback 1fallback 2')
+      expect(container.innerHTML).not.toContain('<!--slot-->')
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+    })
+
+    test('v-once forwarded root shares fallback during hydration', async () => {
+      const data = reactive({ showB: false })
+      const { container } = await testHydration(
+        `<script setup>
+        const components = _components
+        const data = _data
+      </script>
+      <template>
+        <components.Carrier>
+          <template #a><span v-if="false">A</span></template>
+          <template #b><span v-if="data.showB">B</span></template>
+        </components.Carrier>
+      </template>`,
+        {
+          Receiver: `<template><slot><span>fallback</span></slot></template>`,
+          Carrier: `<script setup>const components = _components</script>
+          <template>
+            <components.Receiver>
+              <slot v-once name="a" />
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('fallback')
+
+      data.showB = true
+      await nextTick()
+      expect(container.textContent).toBe('B')
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+    })
+
+    test('shared local fallback participates in aggregate hydration', async () => {
+      const data = reactive({ localA: false })
+      const { container } = await testHydration(
+        `<script setup>const components = _components</script>
+        <template><components.Carrier /></template>`,
+        {
+          Receiver: `<template><slot><b>receiver 1</b><b>receiver 2</b></slot></template>`,
+          Carrier: `<script setup>const components = _components; const data = _data</script>
+          <template>
+            <components.Receiver>
+              <slot name="a"><span v-if="data.localA">local A</span></slot>
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('receiver 1receiver 2')
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+
+      data.localA = true
+      await nextTick()
+      expect(container.textContent).toBe('local A')
+    })
+
+    test('v-for restores slot boundary for roots created after hydration', async () => {
+      const data = reactive({ items: [] as number[], show: false })
+      const { container } = await testHydration(
+        `<script setup>const components = _components; const data = _data</script>
+        <template>
+          <components.Carrier>
+            <span v-if="data.show">content</span>
+          </components.Carrier>
+        </template>`,
+        {
+          Receiver: `<template><slot><b>receiver fallback</b></slot></template>`,
+          Carrier: `<script setup>const components = _components; const data = _data</script>
+          <template>
+            <components.Receiver>
+              <slot v-for="item in data.items" :key="item" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('receiver fallback')
+
+      data.items.push(1)
+      await nextTick()
+      expect(container.textContent).toBe('receiver fallback')
+
+      data.show = true
+      await nextTick()
+      expect(container.textContent).toBe('content')
+    })
+
+    test('vdom shared roots preserve hydration order and receiver fallback', async () => {
+      const data = reactive({ showA: false, showB: true })
+      const { container } = await testWithVDOMApp(
+        `<script setup>const components = _components; const data = _data</script>
+        <template>
+          <components.Carrier>
+            <template #a><span v-if="data.showA">A</span></template>
+            <template #b><span v-if="data.showB">B</span></template>
+          </components.Carrier>
+        </template>`,
+        {
+          Receiver: `<template><slot><b>receiver fallback</b></slot></template>`,
+          Carrier: `<script setup>const components = _components</script>
+          <template>
+            <components.Receiver>
+              <slot name="a" />
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('B')
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+
+      data.showA = true
+      await nextTick()
+      expect(container.textContent).toBe('AB')
+
+      data.showA = false
+      data.showB = false
+      await nextTick()
+      expect(container.textContent).toBe('receiver fallback')
+
+      data.showB = true
+      await nextTick()
+      expect(container.textContent).toBe('B')
+    })
+
+    test('vdom shared roots hydrate from receiver fallback', async () => {
+      const data = reactive({ mount: true, showA: false, showB: false })
+      const { app, container } = await testWithVDOMApp(
+        `<script setup>const components = _components; const data = _data</script>
+        <template>
+          <components.Carrier v-if="data.mount">
+            <template #a><span v-if="data.showA">A</span></template>
+            <template #b><span v-if="data.showB">B</span></template>
+          </components.Carrier>
+        </template>`,
+        {
+          Receiver: `<template><slot><b>receiver fallback</b></slot></template>`,
+          Carrier: `<script setup>const components = _components</script>
+          <template>
+            <components.Receiver>
+              <slot name="a" />
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('receiver fallback')
+      const fallbackNodeCount = container.childNodes.length
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+
+      data.showB = true
+      await nextTick()
+      expect(container.textContent).toBe('B')
+
+      data.showA = true
+      await nextTick()
+      expect(container.textContent).toBe('AB')
+
+      data.showA = false
+      data.showB = false
+      await nextTick()
+      expect(container.textContent).toBe('receiver fallback')
+      expect(container.childNodes).toHaveLength(fallbackNodeCount)
+
+      data.mount = false
+      await nextTick()
+      expect(container.textContent).toBe('')
+      app.unmount()
+    })
+
+    test('vdom shared local fallback participates in aggregate hydration', async () => {
+      const data = reactive({ localA: false, showB: false })
+      const { container } = await testWithVDOMApp(
+        `<script setup>const components = _components; const data = _data</script>
+        <template>
+          <components.Carrier>
+            <template #b><span v-if="data.showB">B</span></template>
+          </components.Carrier>
+        </template>`,
+        {
+          Receiver: `<template><slot><b>receiver fallback</b></slot></template>`,
+          Carrier: `<script setup>const components = _components; const data = _data</script>
+          <template>
+            <components.Receiver>
+              <slot name="a"><span v-if="data.localA">local A</span></slot>
+              <slot name="b" />
+            </components.Receiver>
+          </template>`,
+        },
+        data,
+      )
+
+      expect(container.textContent).toBe('receiver fallback')
+      const fallbackNodeCount = container.childNodes.length
+      expect(`Hydration children mismatch`).not.toHaveBeenWarned()
+
+      data.localA = true
+      await nextTick()
+      expect(container.textContent).toBe('local A')
+
+      data.localA = false
+      await nextTick()
+      expect(container.textContent).toBe('receiver fallback')
+      expect(container.childNodes).toHaveLength(fallbackNodeCount)
+
+      data.showB = true
+      await nextTick()
+      expect(container.textContent).toBe('B')
+
+      data.showB = false
+      await nextTick()
+      expect(container.textContent).toBe('receiver fallback')
+      expect(container.childNodes).toHaveLength(fallbackNodeCount)
+
+      data.localA = true
+      await nextTick()
+      expect(container.textContent).toBe('local A')
     })
 
     test('forwarded slot with empty content', async () => {

@@ -63,6 +63,7 @@ import {
 } from './insertionState'
 import { applyTransitionHooks, isTransitionEnabled } from './transition'
 import { setBlockKey } from './helpers/setKey'
+import { currentSlotBoundary, setCurrentSlotBoundary } from './slotBoundary'
 
 type Source = any[] | Record<any, any> | number | Set<any> | Map<any, any>
 
@@ -136,6 +137,7 @@ export const createFor = (
   const isFragment = !!(flags & VaporVForFlags.IS_FRAGMENT)
 
   const slotOwner = currentSlotOwner
+  const slotBoundary = currentSlotBoundary
 
   if (__DEV__ && !instance) {
     warn('createFor() can only be used inside setup()')
@@ -619,9 +621,14 @@ export const createFor = (
     renderEffect(() => {
       if (!isMounted) return renderList()
       const prevOwner = setCurrentSlotOwner(slotOwner)
+      const restoreBoundary = currentSlotBoundary !== slotBoundary
+      const prevBoundary = restoreBoundary
+        ? setCurrentSlotBoundary(slotBoundary)
+        : null
       try {
         renderList()
       } finally {
+        if (restoreBoundary) setCurrentSlotBoundary(prevBoundary)
         setCurrentSlotOwner(prevOwner)
       }
     })

@@ -149,6 +149,7 @@ import {
 } from './slotFragment'
 import {
   getCurrentSlotEndAnchor,
+  queuePendingSlotContentAnchor,
   startPendingSlotContent,
   withHydratingSlotBoundary,
 } from './dom/hydrateFragment'
@@ -1509,6 +1510,8 @@ function renderVDOMSlot(
   fallback?: VaporSlot,
   once?: boolean,
   slotRoot?: boolean,
+  sharedFallback?: boolean,
+  inheritFallback?: boolean,
 ): VaporFragment {
   let suspense = currentParentSuspense || parentComponent.suspense
   const frag = createInteropFragment()
@@ -1525,6 +1528,7 @@ function renderVDOMSlot(
   }
   let currentParentNode: ParentNode | null = null
   let currentAnchor: Node | null = null
+  let sharedContentStorage: DocumentFragment | undefined
   let disposed = false
   let pendingInOutVNode: VNode | undefined
   let pendingOutIn:
@@ -1581,6 +1585,7 @@ function renderVDOMSlot(
   }
   slotResolutionState = {
     boundary,
+    fallbackBoundaryStop: inheritFallback ? undefined : slotBoundary,
     activeFallback: null,
     fallbackInserted: false,
     pendingRecheck: false,
@@ -1610,8 +1615,32 @@ function renderVDOMSlot(
       }
     },
   }
+  if (sharedFallback && slotBoundary) {
+    registerContentInvalid(
+      slotBoundary,
+      () => {
+        if (!currentParentNode || sharedContentStorage) return
+        const storage = document.createDocumentFragment()
+        let anchor = frag.anchor
+        if (!anchor || anchor.parentNode !== currentParentNode) {
+          anchor = createTextNode()
+        }
+        storage.appendChild(anchor)
+        // VDOM Fragment ranges must keep a common parent while parked so the
+        // renderer can patch them before the aggregate fallback switches back.
+        insert(frag.nodes, storage, anchor, suspense)
+        sharedContentStorage = storage
+        currentParentNode = storage
+        currentAnchor = anchor
+      },
+      frag,
+    )
+  }
   if (slotRoot) {
-    trackSlotBoundaryDirtying(frag, cleanupInvalidContent)
+    trackSlotBoundaryDirtying(
+      frag,
+      sharedFallback ? undefined : cleanupInvalidContent,
+    )
   }
   localFallback = fallback
     ? once
@@ -1761,6 +1790,7 @@ function renderVDOMSlot(
   frag.insert = (parentNode, anchor, parentSuspense) => {
     if (isHydrating) return
     if (parentSuspense !== undefined) suspense = parentSuspense
+    const sharedContentParked = !!sharedContentStorage
     currentParentNode = parentNode
     currentAnchor = anchor
 
@@ -1768,7 +1798,13 @@ function renderVDOMSlot(
       scope.run(render)
       isMounted = true
     } else {
-      if (isVNode(contentState.rendered)) {
+      if (sharedContentParked) {
+        insert(frag.nodes, parentNode, anchor, suspense)
+        sharedContentStorage = undefined
+        if (slotResolutionState.activeFallback) {
+          slotResolutionState.fallbackInserted = true
+        }
+      } else if (isVNode(contentState.rendered)) {
         // move vdom content
         internals.m(
           contentState.rendered,
@@ -1783,14 +1819,17 @@ function renderVDOMSlot(
         insert(contentState.rendered, parentNode, anchor, suspense)
       }
 
-      insertActiveSlotFallback(slotResolutionState)
+      if (!sharedContentParked) {
+        insertActiveSlotFallback(slotResolutionState)
+      }
     }
 
     notifyUpdated()
   }
 
   frag.remove = parentNode => {
-    if (parentNode) {
+    const storage = sharedContentStorage
+    if (parentNode && !storage) {
       currentParentNode = parentNode
     }
     scope.stop()
@@ -1803,9 +1842,16 @@ function renderVDOMSlot(
       leavingElement && (leavingElement as TransitionElement)[leaveCbKey]
     if (leave) leave(true)
     if (contentState.rendered) {
-      removeRenderedContent(contentState.rendered, parentNode)
+      removeRenderedContent(contentState.rendered, storage || parentNode)
     }
     disposeSlotResolution(slotResolutionState)
+    if (storage) {
+      const anchor = frag.anchor
+      if (anchor && anchor.parentNode === storage) {
+        frag.anchor = undefined
+      }
+      sharedContentStorage = undefined
+    }
   }
 
   const render = () => {
@@ -1848,12 +1894,28 @@ function renderVDOMSlot(
             }
 
             if (isHydrating) {
+              const contentStart = currentHydrationNode
+              const contentEnd =
+                contentStart && isComment(contentStart, '[')
+                  ? locateEndAnchor(contentStart)
+                  : null
+              const slotEnd = getCurrentSlotEndAnchor()
+              const deferSharedContent =
+                sharedFallback &&
+                !slotContentValid &&
+                (!contentEnd || contentEnd === slotEnd)
               // An empty VDOM slot fragment is still the hydration owner of the
               // SSR fragment markers when no fallback takes over. Keep hydrating
               // that content so later updates can patch inside the existing
               // range instead of mounting before it.
               const hydratedContent =
-                slotContent && (slotContentValid || !hasSlotFallback(boundary))
+                !deferSharedContent &&
+                slotContent &&
+                (slotContentValid ||
+                  !hasSlotFallback(
+                    boundary,
+                    slotResolutionState.fallbackBoundaryStop,
+                  ))
                   ? slotContent
                   : undefined
               if (isVNode(hydratedContent)) {
@@ -1910,6 +1972,52 @@ function renderVDOMSlot(
                 setRenderedContent(null)
               }
               finishContentUpdate(true)
+              const exposedValid = isValidSlot(frag.nodes)
+              if (
+                sharedFallback &&
+                exposedValid &&
+                contentEnd &&
+                contentEnd !== slotEnd &&
+                currentHydrationNode === contentEnd
+              ) {
+                advanceHydrationNode(contentEnd)
+              } else if (deferSharedContent && !exposedValid) {
+                const anchor = createTextNode()
+                const detachedParent = document.createDocumentFragment()
+                detachedParent.appendChild(anchor)
+                currentParentNode = detachedParent
+                currentAnchor = anchor
+                const attachAnchor = () => {
+                  const insertionAnchor =
+                    contentStart && contentStart.parentNode
+                      ? contentStart
+                      : slotEnd
+                  const parent = insertionAnchor && insertionAnchor.parentNode
+                  if (parent) {
+                    parent.insertBefore(anchor, insertionAnchor)
+                    currentParentNode = parent
+                  }
+                }
+                const queued = queuePendingSlotContentAnchor({
+                  onContent: () => {
+                    attachAnchor()
+                    // Keep the detached anchor out of the parent fragment's
+                    // boundary lookup until its hydration pass has finished.
+                    queuePostFlushCb(() => {
+                      if (!disposed) frag.anchor = anchor
+                    })
+                  },
+                  onFallback: () => {
+                    frag.anchor = anchor
+                  },
+                })
+                if (!queued) {
+                  queuePostFlushCb(() => {
+                    attachAnchor()
+                    if (!disposed) frag.anchor = anchor
+                  })
+                }
+              }
               return
             }
 
@@ -1982,7 +2090,10 @@ function renderVDOMSlot(
                 prevVNode &&
                 !slotContentValid &&
                 transition &&
-                hasSlotFallback(boundary)
+                hasSlotFallback(
+                  boundary,
+                  slotResolutionState.fallbackBoundaryStop,
+                )
               ) {
                 if (mode === 'out-in') {
                   const placeholder =

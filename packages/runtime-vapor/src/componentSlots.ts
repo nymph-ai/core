@@ -271,6 +271,8 @@ export function createSlot(
   const slotScopeIds = scopeId ? [`${scopeId}-s`] : null
   const once = !!(flags & VaporSlotFlags.ONCE)
   const slotRoot = !!(flags & VaporSlotFlags.SLOT_ROOT)
+  const sharedFallback = !!(flags & VaporSlotFlags.SHARED_FALLBACK)
+  const inheritFallback = !!(flags & VaporSlotFlags.INHERIT_FALLBACK)
   const slotProps = rawProps
     ? new Proxy(
         once ? snapshotRawProps(rawProps as RawProps) : rawProps,
@@ -293,6 +295,8 @@ export function createSlot(
       fallback,
       once,
       slotRoot,
+      sharedFallback,
+      inheritFallback,
     )
   } else {
     if (isHydrating) hydrationCursor = captureHydrationCursor()
@@ -307,7 +311,7 @@ export function createSlot(
       isCustomElementSlot,
     )
     const slotFragment = needsSlotFragment
-      ? new SlotFragment(slotRoot)
+      ? new SlotFragment(slotRoot, sharedFallback, inheritFallback)
       : undefined
     let dynamicFragment: DynamicFragment | undefined
     if (slotFragment) {

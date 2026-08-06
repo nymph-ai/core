@@ -104,11 +104,13 @@ function resolvePendingSlotContentAnchors(
 
 export function queuePendingSlotContentAnchor(
   anchor: PendingSlotContentAnchor,
-): void {
+): boolean {
   const state = currentHydratingSlotBoundaryState
   if (state && state.pending) {
     ;(state.pendingAnchors ||= []).push(anchor)
+    return true
   }
+  return false
 }
 
 // Slot content with fallback is unresolved until it creates a valid node.

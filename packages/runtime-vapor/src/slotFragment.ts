@@ -44,10 +44,11 @@ import { setBlockKey } from './helpers/setKey'
 function renderSlotFallback(
   boundary: SlotBoundaryContext | null,
   scope: EffectScope,
+  stopBefore?: SlotBoundaryContext | null,
 ): Block | undefined {
   let block: Block | undefined
 
-  while (boundary) {
+  while (boundary && boundary !== stopBefore) {
     const current = boundary
     const localFallback = current.getFallback()
 
@@ -69,7 +70,8 @@ function renderSlotFallback(
               // place.
               markDirty: force =>
                 current.markDirty(
-                  !!force || (!selected && hasSlotFallback(current.parent)),
+                  !!force ||
+                    (!selected && hasSlotFallback(current.parent, stopBefore)),
                 ),
             },
             localFallback,
@@ -95,6 +97,10 @@ export interface SlotResolutionState {
   // The slot's own resolution point; its parent chain supplies inherited
   // fallbacks for forwarded slots.
   boundary: SlotBoundaryContext
+  // An exclusive outer boundary whose fallback this state cannot consume.
+  // Shared roots report validity there for one aggregate decision; ordinary
+  // nested outlets stop there because they do not own the enclosing fallback.
+  fallbackBoundaryStop?: SlotBoundaryContext | null
   // The committed fallback block, or null while content is exposed.
   activeFallback: Block | null
   // A committed fallback can be invalid and therefore remain detached.
@@ -188,7 +194,11 @@ function renderFallbackInScope(
   let renderedFallback: Block | undefined
   state.isRenderingFallback = true
   try {
-    renderedFallback = renderSlotFallback(state.boundary, scope)
+    renderedFallback = renderSlotFallback(
+      state.boundary,
+      scope,
+      state.fallbackBoundaryStop,
+    )
   } catch (err) {
     scope.stop()
     throw err
@@ -324,7 +334,10 @@ export function recheckSlotResolution(
       // If the selected fallback becomes invalid and no inherited fallback can
       // take over, keep it active. This is an internal fallback update, so its
       // anchors/effects must stay live until it becomes valid again.
-      if (!fallbackValid && hasSlotFallback(state.boundary.parent)) {
+      if (
+        !fallbackValid &&
+        hasSlotFallback(state.boundary.parent, state.fallbackBoundaryStop)
+      ) {
         renderAndCommitSlotFallback(state, true)
       } else if (force && fallbackValid) {
         renderAndCommitSlotFallback(state, true)

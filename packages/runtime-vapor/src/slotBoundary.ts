@@ -87,8 +87,9 @@ export function registerContentInvalid(
 
 export function hasSlotFallback(
   boundary: SlotBoundaryContext | null | undefined,
+  stopBefore?: SlotBoundaryContext | null,
 ): boolean {
-  while (boundary) {
+  while (boundary && boundary !== stopBefore) {
     if (boundary.getFallback()) {
       return true
     }

@@ -9,7 +9,10 @@ import {
   insert,
   isValidBlock,
   isValidSlot,
+  move,
   remove,
+  removeAttachedNodes,
+  removeNode,
 } from './block'
 import {
   type GenericComponentInstance,
@@ -37,6 +40,7 @@ import { currentSlotOwner, setCurrentSlotOwner } from './componentSlots'
 import {
   type SlotBoundaryContext,
   currentSlotBoundary,
+  registerContentInvalid,
   setCurrentSlotBoundary,
   trackSlotBoundaryDirtying,
   withSlotBoundary,
@@ -45,6 +49,7 @@ import {
   getCurrentSlotEndAnchor,
   hydrateDynamicFragmentAnchor,
   prepareDeferredHydrationAnchor,
+  queuePendingSlotContentAnchor,
   startPendingSlotContent,
   withHydratingSlotBoundary,
 } from './dom/hydrateFragment'
@@ -478,9 +483,39 @@ export class SlotFragment
   private localFallback?: BlockFn
   private isUpdating = false
   private ownBoundary?: SlotBoundaryContext
+  readonly fallbackBoundaryStop?: SlotBoundaryContext | null
   // Slot-root outlets expose their content validity to the enclosing boundary.
-  constructor(private readonly notifyParentBoundary: boolean = false) {
+  constructor(
+    private readonly notifyParentBoundary: boolean = false,
+    private readonly sharedFallback: boolean = false,
+    inheritFallback: boolean = false,
+  ) {
     super(isHydrating || __DEV__ ? 'slot' : undefined, false, false, false)
+    if (!inheritFallback) {
+      this.fallbackBoundaryStop = this.slotBoundary
+    }
+    if (sharedFallback) {
+      if (this.slotBoundary) {
+        registerContentInvalid(
+          this.slotBoundary,
+          () => {
+            for (let i = 0; i < this.onContentInvalid.length; i++) {
+              this.onContentInvalid[i]()
+            }
+            const anchor = this.anchor
+            const parent = anchor.parentNode
+            if (parent) {
+              removeAttachedNodes(this.content, parent)
+              if (this.activeFallback) {
+                removeAttachedNodes(this.activeFallback, parent)
+              }
+              removeNode(anchor, parent)
+            }
+          },
+          this,
+        )
+      }
+    }
     if (!isHydrating) {
       this.insert = (parent, anchor, parentSuspense) =>
         this.insertSlot(parent, anchor, parentSuspense)
@@ -589,18 +624,23 @@ export class SlotFragment
     try {
       const shouldForce = prevLocalFallback !== fallback
       if (isHydrating) {
-        // Forwarded content without local fallback must not run inherited
-        // fallback resolution itself. It only restores its own content anchor;
-        // the receiver slot boundary decides whether inherited fallback
-        // should run.
-        if (this.forwarded && !fallback) {
+        // Forwarded roots that do not own an inherited fallback restore only
+        // their exposed branch. The receiver decides its fallback after all
+        // shared roots have reported their final content/local-fallback result.
+        if (this.forwarded && (this.sharedFallback || !fallback)) {
           const { contentStart, contentValid } = this.updateHydratingContent(
             slotRender,
             key,
           )
-          this.syncNodes()
-          this.lastNodesValid = contentValid
-          if (contentValid) {
+          let exposedValid = contentValid
+          if (this.sharedFallback) {
+            recheckSlotResolution(this, shouldForce || this.pendingRecheckForce)
+            exposedValid = isValidSlot(this.nodes)
+          } else {
+            this.syncNodes()
+            this.lastNodesValid = contentValid
+          }
+          if (exposedValid) {
             const end =
               contentStart && isComment(contentStart, '[')
                 ? locateEndAnchor(contentStart)
@@ -609,11 +649,62 @@ export class SlotFragment
               this.anchor = markHydrationAnchor(end)
               advanceHydrationNode(end)
             } else {
-              hydrateDynamicFragmentAnchor(this, !isValidBlock(this.content))
+              hydrateDynamicFragmentAnchor(this, !isValidBlock(this.nodes))
+            }
+          } else if (this.sharedFallback) {
+            const slotEnd = getCurrentSlotEndAnchor()
+            const end =
+              contentStart && isComment(contentStart, '[')
+                ? locateEndAnchor(contentStart)
+                : null
+            if (end && end !== slotEnd) {
+              // Move past this candidate range so later sibling roots hydrate
+              // from their own position. The parent aggregate decision below
+              // determines whether this root actually owns the range.
+              advanceHydrationNode(end)
+            }
+            const anchor = markHydrationAnchor(
+              __DEV__
+                ? createComment(this.anchorLabel ?? '')
+                : createTextNode(),
+            )
+            this.anchor = anchor
+            const previous = slotEnd && slotEnd.previousSibling
+            if (previous && isComment(previous, ']')) {
+              markHydrationAnchor(previous)
+            }
+            const queued = queuePendingSlotContentAnchor({
+              onContent: () => {
+                const candidate = end && end !== slotEnd ? end : null
+                const insertionAnchor = candidate || contentStart || slotEnd
+                const parent = insertionAnchor && insertionAnchor.parentNode
+                if (!parent) return
+
+                if (candidate) {
+                  this.anchor = markHydrationAnchor(candidate)
+                } else {
+                  parent.insertBefore(anchor, insertionAnchor)
+                }
+                move(this.nodes, parent, this.anchor)
+              },
+              onFallback: () => {},
+            })
+            if (!queued) {
+              if (end && end !== slotEnd) {
+                markHydrationAnchor(end)
+              }
+              const parent = slotEnd && slotEnd.parentNode
+              if (parent) {
+                queuePostFlushCb(() => {
+                  if (slotEnd.parentNode === parent) {
+                    parent.insertBefore(anchor, slotEnd)
+                  }
+                })
+              }
             }
           } else {
-            // Empty forwarded content should not claim the receiver slot's SSR
-            // close marker. Queue its runtime anchor before that marker so
+            // Empty forwarded content should not claim the receiver slot's
+            // SSR close marker. Queue its runtime anchor before that marker so
             // fallback hydration can finish first and the final DOM matches CSR.
             const anchor = (this.anchor = markHydrationAnchor(
               __DEV__
