@@ -130,6 +130,7 @@ export interface KeyIRNode extends BaseIRNode, EffectBoundary {
   id: number
   value: SimpleExpressionNode
   block: BlockIRNode
+  slotRoot?: boolean
   parent?: number
   anchor?: number
   logicalIndex?: number
