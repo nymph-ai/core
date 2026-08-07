@@ -68,7 +68,15 @@ export function next(node: Node, logicalIndex?: number): Node {
       logicalIndex!,
     )!
   }
-  return _next(node)
+  // The vapor compiler emits `next(node, n)` to mean "advance n siblings"
+  // (e.g. a <dl> walks 0 -> 1 -> 3 -> 5 via next(child,1), next(n,2), ...).
+  // Honouring that only while hydrating makes every multi-step walk land on
+  // the wrong node outside hydration: it stops one short, typically on a
+  // whitespace text node, and `txt()` then returns null.
+  let n: Node = node
+  let steps = logicalIndex == null ? 1 : logicalIndex
+  while (steps-- > 0 && n) n = _next(n)
+  return n
 }
 
 /*@__NO_SIDE_EFFECTS__*/
