@@ -24,8 +24,20 @@ export let insertionIndex: number | undefined
 export function setInsertionState(
   parent: ParentNode & { $fc?: Node | null },
   anchor?: Node | 0 | null,
-  logicalIndex: number | undefined = anchor === 0 ? 0 : undefined,
+  logicalIndex: number | undefined | true = anchor === 0 ? 0 : undefined,
 ): void {
+  // Compiler output in the wild passes `true` here to mean "insert at the
+  // front of parent" — the same thing this function already expresses as the
+  // `anchor === 0` sentinel. Without this, `true` is taken as a logical index
+  // and `anchor: null` means "no anchor", so a block that should be inserted
+  // before the parent's existing static children is appended after them
+  // instead. A `v-for` followed by a static sibling then renders the loop
+  // *after* that sibling, i.e. the document comes out in the wrong order.
+  if (logicalIndex === true) {
+    anchor = 0
+    logicalIndex = 0
+  }
+
   insertionParent = parent
   insertionIndex = logicalIndex
 

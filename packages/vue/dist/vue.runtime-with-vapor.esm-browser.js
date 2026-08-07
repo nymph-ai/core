@@ -10213,6 +10213,10 @@ let insertionIndex;
 * insertion on client-side render, and used for node adoption during hydration.
 */
 function setInsertionState(parent, anchor, logicalIndex = anchor === 0 ? 0 : void 0) {
+	if (logicalIndex === true) {
+		anchor = 0;
+		logicalIndex = 0;
+	}
 	insertionParent = parent;
 	insertionIndex = logicalIndex;
 	if (anchor !== void 0) if (isHydrating$1) insertionAnchor = void 0;
